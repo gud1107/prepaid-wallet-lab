@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="lab.wallet.mapper.WalletMapper">
+
+    <!-- ===================== 지갑 ===================== -->
+
+    <insert id="insertWallet" useGeneratedKeys="true" keyProperty="walletId" keyColumn="wallet_id">
+        INSERT INTO wallet (user_id, balance) VALUES (#{userId}, #{balance})
+    </insert>
+
+    <select id="findWallet" resultType="lab.wallet.domain.Wallet">
+        SELECT wallet_id, user_id, balance FROM wallet WHERE wallet_id = #{walletId}
+    </select>
+
+    <update id="increaseBalance">
+        UPDATE wallet SET balance = balance + #{amount} WHERE wallet_id = #{walletId}
+    </update>
+
+    <!--
+        핵심: "읽고 → 자바에서 빼고 → 덮어쓰기"가 아니라, DB가 한 문장 안에서
+        조건 확인과 차감을 같이 한다. 동시에 들어와도 행 잠금 때문에 한 줄로 서고,
+        잔액이 모자라면 영향받은 행이 0이 된다.
+    -->
+    <update id="decreaseBalanceIfEnough">
+        UPDATE wallet
+           SET balance = balance - #{amount}
+         WHERE wallet_id = #{walletId}
+           AND balance &gt;= #{amount}
+    </update>
+
+    <!-- 나쁜 예(갱신 손실 재현용): 자바에서 계산한 값으로 덮어쓴다 -->
+    <update id="overwriteBalance">
+        UPDATE wallet SET balance = #{balance} WHERE wallet_id = #{walletId}
+    </update>
+
+    <!-- ===================== 거래 원장 ===================== -->
+
+    <insert id="insertTx" useGeneratedKeys="true" keyProperty="txId" keyColumn="tx_id">
+        INSERT INTO wallet_tx (wallet_id, tx_type, amount, merchant_id, origin_tx_id, idempotency_key, tx_date)
+        VALUES (#{walletId}, #{txType}, #{amount}, #{merchantId}, #{originTxId}, #{idempotencyKey}, #{txDate})
+    </insert>
+
+    <select id="findTxByIdemKey" resultType="lab.wallet.domain.WalletTx">
+        SELECT tx_id, wallet_id, tx_type, amount, merchant_id, origin_tx_id, refunded_amount, idempotency_key, tx_date
+          FROM wallet_tx
+         WHERE idempotency_key = #{idempotencyKey}
+    </select>
+
+    <select id="findTxForUpdate" resultType="lab.wallet.domain.WalletTx">
+        SELECT tx_id, wallet_id, tx_type, amount, merchant_id, origin_tx_id, refunded_amount, idempotency_key, tx_date
+          FROM wallet_tx
+         WHERE tx_id = #{txId}
+           FOR UPDATE
+    </select>
+
+    <update id="addRefundedAmount">
+        UPDATE wallet_tx SET refunded_amount = refunded_amount + #{amount} WHERE tx_id = #{txId}
+    </update>
+
+    <select id="sumAmountByType" resultType="long">
+        SELECT COALESCE(SUM(amount), 0) FROM wallet_tx WHERE wallet_id = #{walletId} AND tx_type = #{txType}
+    </select>
+
+    <select id="countTxByWallet" resultType="int">
+        SELECT COUNT(*) FROM wallet_tx WHERE wallet_id = #{walletId}
+    </select>
+
+    <!-- ===================== 정산 ===================== -->
+
+    <!-- 다시 돌려도 결과가 같도록: 그날 것을 지우고 새로 집계(같은 트랜잭션 안) -->
+    <delete id="deleteSettlement">
+        DELETE FROM settlement_daily WHERE settle_date = #{settleDate}
+    </delete>
+
+    <insert id="insertSettlement">
+        INSERT INTO settlement_daily (settle_date, merchant_id, use_amount, refund_amount, net_amount, tx_count)
+        SELECT #{settleDate},
+               merchant_id,
+               SUM(CASE WHEN tx_type = 'USE'    THEN amount ELSE 0 END),
+               SUM(CASE WHEN tx_type = 'REFUND' THEN amount ELSE 0 END),
+               SUM(CASE WHEN tx_type = 'USE'    THEN amount ELSE -amount END),
+               COUNT(*)
+          FROM wallet_tx
+         WHERE tx_date = #{settleDate}
+           AND tx_type IN ('USE', 'REFUND')
+           AND merchant_id IS NOT NULL
+         GROUP BY merchant_id
+    </insert>
+
+    <select id="findSettlements" resultType="lab.wallet.domain.Settlement">
+        SELECT settle_date, merchant_id, use_amount, refund_amount, net_amount, tx_count
+          FROM settlement_daily
+         WHERE settle_date = #{settleDate}
+         ORDER BY merchant_id
+    </select>
+
+    <!-- ===================== 대사 ===================== -->
+
+    <insert id="insertExternalTx">
+        INSERT INTO external_tx (idempotency_key, tx_type, amount, tx_date)
+        VALUES (#{idempotencyKey}, #{txType}, #{amount}, #{txDate})
+    </insert>
+
+    <!--
+        내부 원장(사용·환불)과 외부 내역을 거래키로 맞춰 본다.
+        1) 우리한테만 있음  2) 외부에만 있음  3) 둘 다 있는데 금액이 다름
+    -->
+    <select id="reconcile" resultType="lab.wallet.domain.ReconResult">
+        SELECT 'ONLY_INTERNAL' AS result_type, i.idempotency_key, i.amount AS internal_amount, NULL AS external_amount
+          FROM wallet_tx i
+          LEFT JOIN external_tx e ON e.idempotency_key = i.idempotency_key AND e.tx_date = i.tx_date
+         WHERE i.tx_date = #{txDate} AND i.tx_type IN ('USE', 'REFUND') AND e.ext_id IS NULL
+        UNION ALL
+        SELECT 'ONLY_EXTERNAL', e.idempotency_key, NULL, e.amount
+          FROM external_tx e
+          LEFT JOIN wallet_tx i ON i.idempotency_key = e.idempotency_key AND i.tx_date = e.tx_date
+         WHERE e.tx_date = #{txDate} AND i.tx_id IS NULL
+        UNION ALL
+        SELECT 'AMOUNT_MISMATCH', i.idempotency_key, i.amount, e.amount
+          FROM wallet_tx i
+          JOIN external_tx e ON e.idempotency_key = i.idempotency_key AND e.tx_date = i.tx_date
+         WHERE i.tx_date = #{txDate} AND i.amount &lt;&gt; e.amount
+        ORDER BY 2
+    </select>
+</mapper>

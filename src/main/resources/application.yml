@@ -1,0 +1,16 @@
+spring:
+  datasource:
+    # 실습용 메모리 DB. LOCK_TIMEOUT: 같은 행을 기다리는 최대 시간(ms)
+    url: jdbc:h2:mem:wallet;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000
+    username: sa
+    password:
+    hikari:
+      maximum-pool-size: 20
+  sql:
+    init:
+      mode: always
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
